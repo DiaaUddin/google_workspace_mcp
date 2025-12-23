@@ -999,6 +999,356 @@ async def create_sheet(
     return text_output
 
 
+# --- Chart Operations ---
+
+CHART_TYPES = {
+    "BAR": "BAR",
+    "LINE": "LINE",
+    "COLUMN": "COLUMN",
+    "PIE": "PIE",
+    "SCATTER": "SCATTER",
+    "AREA": "AREA",
+    "COMBO": "COMBO",
+}
+
+LEGEND_POSITIONS = {
+    "BOTTOM": "BOTTOM_LEGEND",
+    "LEFT": "LEFT_LEGEND",
+    "RIGHT": "RIGHT_LEGEND",
+    "TOP": "TOP_LEGEND",
+    "NONE": "NO_LEGEND",
+}
+
+
+@server.tool()
+@handle_http_errors("create_chart", service_type="sheets")
+@require_google_service("sheets", "sheets_write")
+async def create_chart(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    data_range: str,
+    chart_type: str = "COLUMN",
+    title: Optional[str] = None,
+    legend_position: str = "BOTTOM",
+    anchor_cell: Optional[str] = None,
+    width: int = 600,
+    height: int = 400,
+) -> str:
+    """
+    Creates an embedded chart in a Google Spreadsheet.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        data_range (str): A1-style range for chart data (e.g., "Sheet1!A1:B10"). Required.
+        chart_type (str): Chart type: BAR, LINE, COLUMN, PIE, SCATTER, AREA, COMBO. Defaults to COLUMN.
+        title (Optional[str]): Chart title. Defaults to None.
+        legend_position (str): Legend position: BOTTOM, LEFT, RIGHT, TOP, NONE. Defaults to BOTTOM.
+        anchor_cell (Optional[str]): Cell to anchor chart (e.g., "D1"). If not provided, creates chart on new sheet.
+        width (int): Chart width in pixels. Defaults to 600.
+        height (int): Chart height in pixels. Defaults to 400.
+
+    Returns:
+        str: Confirmation with chart ID and position details.
+    """
+    logger.info(
+        f"[create_chart] Invoked. Email: '{user_google_email}', Spreadsheet: {spreadsheet_id}, "
+        f"Range: {data_range}, Type: {chart_type}"
+    )
+
+    # Validate chart type
+    chart_type_upper = chart_type.upper()
+    if chart_type_upper not in CHART_TYPES:
+        raise UserInputError(
+            f"chart_type must be one of {list(CHART_TYPES.keys())}. Got: {chart_type}"
+        )
+
+    # Validate legend position
+    legend_upper = legend_position.upper()
+    if legend_upper not in LEGEND_POSITIONS:
+        raise UserInputError(
+            f"legend_position must be one of {list(LEGEND_POSITIONS.keys())}. Got: {legend_position}"
+        )
+
+    # Get spreadsheet metadata to resolve sheet IDs
+    metadata = await asyncio.to_thread(
+        service.spreadsheets()
+        .get(
+            spreadsheetId=spreadsheet_id,
+            fields="sheets(properties(sheetId,title))",
+        )
+        .execute
+    )
+    sheets = metadata.get("sheets", [])
+
+    # Parse data range to GridRange
+    data_grid_range = _parse_a1_range(data_range, sheets)
+
+    # Build chart spec based on type
+    if chart_type_upper == "PIE":
+        # Pie charts have different structure
+        chart_spec = {
+            "title": title or "",
+            "pieChart": {
+                "legendPosition": LEGEND_POSITIONS[legend_upper],
+                "domain": {
+                    "sourceRange": {
+                        "sources": [{
+                            "sheetId": data_grid_range.get("sheetId"),
+                            "startRowIndex": data_grid_range.get("startRowIndex"),
+                            "endRowIndex": data_grid_range.get("endRowIndex"),
+                            "startColumnIndex": data_grid_range.get("startColumnIndex"),
+                            "endColumnIndex": data_grid_range.get("startColumnIndex", 0) + 1,
+                        }]
+                    }
+                },
+                "series": {
+                    "sourceRange": {
+                        "sources": [{
+                            "sheetId": data_grid_range.get("sheetId"),
+                            "startRowIndex": data_grid_range.get("startRowIndex"),
+                            "endRowIndex": data_grid_range.get("endRowIndex"),
+                            "startColumnIndex": data_grid_range.get("startColumnIndex", 0) + 1,
+                            "endColumnIndex": data_grid_range.get("endColumnIndex"),
+                        }]
+                    }
+                },
+            }
+        }
+    else:
+        # Basic chart (bar, line, column, scatter, area, combo)
+        chart_spec = {
+            "title": title or "",
+            "basicChart": {
+                "chartType": CHART_TYPES[chart_type_upper],
+                "legendPosition": LEGEND_POSITIONS[legend_upper],
+                "domains": [{
+                    "domain": {
+                        "sourceRange": {
+                            "sources": [{
+                                "sheetId": data_grid_range.get("sheetId"),
+                                "startRowIndex": data_grid_range.get("startRowIndex"),
+                                "endRowIndex": data_grid_range.get("endRowIndex"),
+                                "startColumnIndex": data_grid_range.get("startColumnIndex"),
+                                "endColumnIndex": data_grid_range.get("startColumnIndex", 0) + 1,
+                            }]
+                        }
+                    }
+                }],
+                "series": [{
+                    "series": {
+                        "sourceRange": {
+                            "sources": [{
+                                "sheetId": data_grid_range.get("sheetId"),
+                                "startRowIndex": data_grid_range.get("startRowIndex"),
+                                "endRowIndex": data_grid_range.get("endRowIndex"),
+                                "startColumnIndex": data_grid_range.get("startColumnIndex", 0) + 1,
+                                "endColumnIndex": data_grid_range.get("endColumnIndex"),
+                            }]
+                        }
+                    },
+                    "targetAxis": "LEFT_AXIS",
+                }],
+                "headerCount": 1,
+            }
+        }
+
+    # Build position
+    if anchor_cell:
+        # Parse anchor cell to get row/column indices
+        anchor_range = _parse_a1_range(anchor_cell, sheets)
+        position = {
+            "overlayPosition": {
+                "anchorCell": {
+                    "sheetId": anchor_range.get("sheetId"),
+                    "rowIndex": anchor_range.get("startRowIndex", 0),
+                    "columnIndex": anchor_range.get("startColumnIndex", 0),
+                },
+                "widthPixels": width,
+                "heightPixels": height,
+            }
+        }
+    else:
+        # Create on new sheet
+        position = {"newSheet": True}
+
+    # Build the request
+    add_chart_request = {
+        "addChart": {
+            "chart": {
+                "spec": chart_spec,
+                "position": position,
+            }
+        }
+    }
+
+    response = await asyncio.to_thread(
+        service.spreadsheets()
+        .batchUpdate(
+            spreadsheetId=spreadsheet_id,
+            body={"requests": [add_chart_request]}
+        )
+        .execute
+    )
+
+    # Extract chart ID from response
+    replies = response.get("replies", [])
+    chart_id = None
+    if replies and "addChart" in replies[0]:
+        chart_id = replies[0]["addChart"]["chart"].get("chartId")
+
+    position_desc = f"anchored at {anchor_cell}" if anchor_cell else "on new sheet"
+    text_output = (
+        f"Successfully created {chart_type_upper} chart in spreadsheet {spreadsheet_id} "
+        f"for {user_google_email}. Chart ID: {chart_id} | Position: {position_desc} | "
+        f"Size: {width}x{height}px"
+    )
+
+    if title:
+        text_output += f" | Title: '{title}'"
+
+    logger.info(f"[create_chart] Created chart {chart_id} for {user_google_email}")
+    return text_output
+
+
+@server.tool()
+@handle_http_errors("list_charts", is_read_only=True, service_type="sheets")
+@require_google_service("sheets", "sheets_read")
+async def list_charts(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+) -> str:
+    """
+    Lists all charts in a Google Spreadsheet.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+
+    Returns:
+        str: Formatted list of charts with IDs, titles, types, and positions.
+    """
+    logger.info(
+        f"[list_charts] Invoked. Email: '{user_google_email}', Spreadsheet: {spreadsheet_id}"
+    )
+
+    spreadsheet = await asyncio.to_thread(
+        service.spreadsheets()
+        .get(
+            spreadsheetId=spreadsheet_id,
+            fields="sheets(properties(sheetId,title),charts(chartId,position,spec(title,basicChart(chartType),pieChart)))",
+        )
+        .execute
+    )
+
+    sheets = spreadsheet.get("sheets", [])
+    all_charts = []
+
+    for sheet in sheets:
+        sheet_props = sheet.get("properties", {})
+        sheet_title = sheet_props.get("title", "Unknown")
+        sheet_id = sheet_props.get("sheetId")
+        charts = sheet.get("charts", [])
+
+        for chart in charts:
+            chart_id = chart.get("chartId")
+            spec = chart.get("spec", {})
+            chart_title = spec.get("title", "Untitled")
+
+            # Determine chart type
+            if "basicChart" in spec:
+                chart_type = spec["basicChart"].get("chartType", "Unknown")
+            elif "pieChart" in spec:
+                chart_type = "PIE"
+            else:
+                chart_type = "Unknown"
+
+            # Get position info
+            position = chart.get("position", {})
+            if "overlayPosition" in position:
+                overlay = position["overlayPosition"]
+                anchor = overlay.get("anchorCell", {})
+                pos_desc = f"anchored at row {anchor.get('rowIndex', 0)}, col {anchor.get('columnIndex', 0)}"
+            elif "newSheet" in position:
+                pos_desc = "on dedicated sheet"
+            else:
+                pos_desc = "unknown position"
+
+            all_charts.append({
+                "chart_id": chart_id,
+                "title": chart_title,
+                "type": chart_type,
+                "sheet": sheet_title,
+                "sheet_id": sheet_id,
+                "position": pos_desc,
+            })
+
+    if not all_charts:
+        return f"No charts found in spreadsheet {spreadsheet_id} for {user_google_email}."
+
+    chart_lines = [
+        f"Found {len(all_charts)} chart(s) in spreadsheet {spreadsheet_id}:"
+    ]
+    for c in all_charts:
+        chart_lines.append(
+            f"  - Chart ID: {c['chart_id']} | Type: {c['type']} | Title: '{c['title']}' | "
+            f"Sheet: '{c['sheet']}' | Position: {c['position']}"
+        )
+
+    logger.info(f"[list_charts] Found {len(all_charts)} charts for {user_google_email}")
+    return "\n".join(chart_lines)
+
+
+@server.tool()
+@handle_http_errors("delete_chart", service_type="sheets")
+@require_google_service("sheets", "sheets_write")
+async def delete_chart(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    chart_id: int,
+) -> str:
+    """
+    Deletes a chart from a Google Spreadsheet.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        chart_id (int): The ID of the chart to delete. Required.
+
+    Returns:
+        str: Confirmation of successful deletion.
+    """
+    logger.info(
+        f"[delete_chart] Invoked. Email: '{user_google_email}', Spreadsheet: {spreadsheet_id}, Chart: {chart_id}"
+    )
+
+    delete_request = {
+        "deleteEmbeddedObject": {
+            "objectId": chart_id
+        }
+    }
+
+    await asyncio.to_thread(
+        service.spreadsheets()
+        .batchUpdate(
+            spreadsheetId=spreadsheet_id,
+            body={"requests": [delete_request]}
+        )
+        .execute
+    )
+
+    text_output = (
+        f"Successfully deleted chart {chart_id} from spreadsheet {spreadsheet_id} "
+        f"for {user_google_email}."
+    )
+
+    logger.info(f"[delete_chart] Deleted chart {chart_id} for {user_google_email}")
+    return text_output
+
+
 # Create comment management tools for sheets
 _comment_tools = create_comment_tools("spreadsheet", "spreadsheet_id")
 

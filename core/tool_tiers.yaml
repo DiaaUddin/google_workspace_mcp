@@ -77,8 +77,11 @@ sheets:
   extended:
     - list_spreadsheets
     - get_spreadsheet_info
+    - list_charts
   complete:
     - create_sheet
+    - create_chart
+    - delete_chart
     - read_spreadsheet_comments
     - create_spreadsheet_comment
     - reply_to_spreadsheet_comment
